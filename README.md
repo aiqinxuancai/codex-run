@@ -1,72 +1,131 @@
-# codex-delegate (`codex-run`)
+<div align="center">
 
-Universal, zero-dependency Agent Skill & Python 3.9+ CLI orchestrator that lets **any AI coding agent** (Claude Code, Gemini CLI, Antigravity, Cursor, Windsurf, Cline, OpenCode, or custom automation) control the local **OpenAI Codex CLI** as a disciplined, sandboxed, KV-cache-friendly subagent.
+# codex-run
 
-## Features
-- **Agent-agnostic & Portable**: Follows the open Agent Skills specification (`SKILL.md` + `scripts/` + `schemas/` + `references/`). Zero hardcoded machine paths; auto-detects local `codex` binary and `~/.codex/config.toml` defaults (secrets always redacted).
-- **Zero Third-Party Dependencies**: Pure Python 3.9+ standard library (`tomllib` on 3.11+ with built-in stdlib TOML fallback for 3.9/3.10; pure-stdlib RFC 6455 WebSocket client for optional `codex app-server`).
-- **Strict Least-Privilege Sandbox**: Explicitly enforces `workspace-write` (`dev`) or `read-only` (`audit`, `plan-review`, `review`, `research`), overriding permissive local config defaults.
-- **Persistent Sessions & KV-Cache Reuse**: Never passes `--ephemeral`. Emits `thread_id` and copy-pasteable `resume` command on startup; `resume` automatically inherits the tracked thread's mode & sandbox.
-- **Dual Backend (`app-server` + `exec` fallback)**: Automatically reuses a running local capability-token-authenticated `codex app-server` daemon (enabling `fork` & live mid-turn `steer`), and smoothly falls back to `codex exec --json`.
-- **Production Hardening**: Generous wall-clock timeouts (40–60 min) + idle watchdog (10–12 min), clean cross-platform process-tree teardown, Windows UTF-8 / `CREATE_NO_WINDOW` / `.cmd`+`.exe` support, safe `stdin` / `--prompt-file` delivery, streaming `progress.log`, clean `result.md`, and optional `--json-summary`.
-- **Parallel Worktree Ready**: Built-in `--target-dir` (auto-sets `CARGO_TARGET_DIR` + `CODEX_TARGET_DIR` and adds writable root in `workspace-write`), `--add-dir`, and `--env KEY=VAL`.
+**Let any AI coding agent orchestrate your local OpenAI Codex CLI as a subagent.**
 
-## Directory Layout
-```text
-.
-├── SKILL.md                          # Universal Agent Skill instructions (for any host agent)
-├── README.md                         # Quickstart, installation & command cheatsheet
-├── schemas/
-│   └── audit-report.schema.json      # Strict P0/P1/P2 adversarial audit JSON Schema
-├── scripts/
-│   ├── codex_run.py                  # Cross-platform Python 3.9+ stdlib orchestrator
-│   └── test_codex_run.py             # Unit test suite (stdlib unittest)
-└── references/
-    └── host-agent-rules.md           # Drop-in rules snippet for AGENTS.md / CLAUDE.md / GEMINI.md
-```
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-2ea44f?style=flat-square)](#)
+[![Cross-Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555?style=flat-square)](#)
+[![Agent Skills](https://img.shields.io/badge/standard-Agent%20Skills-7c3aed?style=flat-square)](./SKILL.md)
 
-## Install Into Any Host Agent
+**English** · [简体中文](./README.zh-CN.md)
 
-Copy or symlink this directory as `codex-delegate` into your agent's skill folder:
+</div>
 
-| Host Agent | Global Skill Path | Project-Local Skill Path | Rules File (optional) |
+---
+
+`codex-run` packages a portable [Agent Skill](./SKILL.md) and a lightweight Python CLI wrapper ([`scripts/codex_run.py`](./scripts/codex_run.py)) so **Claude Code, Gemini CLI, Antigravity, Cursor, Windsurf, Cline, OpenCode, or custom scripts** can delegate heavy coding waves, deep repo research, and adversarial P0/P1/P2 audits to your local `codex` CLI — without fragile MCP polling loops.
+
+## Highlights
+
+- **Universal & Drop-In** — Follows the open Agent Skills layout with zero hardcoded paths; works with any lead agent out of the box.
+- **Zero Dependencies** — Pure Python 3.9+ standard library, cross-platform across Windows (UTF-8 + no popup windows + `.cmd`/`.exe`), macOS, and Linux.
+- **Least-Privilege Sandboxing** — Explicitly enforces `workspace-write` for coding and `read-only` for audits/reviews, overriding permissive local defaults.
+- **KV-Cache Continuity** — Sessions persist by default (`thread_id` printed on startup) so follow-ups and timeout recoveries run via `resume` instead of cold restarts.
+- **Built for Real Workloads** — Long wall-clock timeouts (40–60m) + idle watchdog (10–12m), clean process-tree teardown, structured P0/P1/P2 audit schema, parallel `--target-dir` isolation, and optional persistent `codex app-server` daemon (`fork` / live `steer`).
+
+## Quick Start
+
+### 1. Prerequisites
+- Python **3.9+**
+- Local [`codex`](https://github.com/openai/codex) CLI installed and configured (`~/.codex/config.toml`)
+
+### 2. Install the Skill
+Copy or symlink this repository as `codex-delegate` into your agent's skills directory:
+
+| Host Agent | Global Skill Path | Project-Local Path | Optional Rules File |
 | :--- | :--- | :--- | :--- |
-| **Antigravity / Open Standard** | `~/.agents/skills/codex-delegate/` (+ `~/.gemini/config/skills.json`) | `.agents/skills/codex-delegate/` | `~/.gemini/GEMINI.md` |
+| **Antigravity** | `~/.agents/skills/codex-delegate/` | `.agents/skills/codex-delegate/` | `~/.gemini/GEMINI.md` |
 | **Claude Code** | `~/.claude/skills/codex-delegate/` | `.claude/skills/codex-delegate/` | `~/.claude/CLAUDE.md` |
 | **Gemini CLI** | `~/.agents/skills/codex-delegate/` | `.agents/skills/codex-delegate/` | `~/.gemini/GEMINI.md` |
 | **Cursor / Windsurf / Cline / OpenCode** | `~/.agents/skills/codex-delegate/` | `.agents/skills/codex-delegate/` | `AGENTS.md` / `.cursor/rules/` |
 
-You can also point any agent directly at this repository directory without copying.
+> **Tip**: Paste [`references/host-agent-rules.md`](./references/host-agent-rules.md) into your host agent's rules file to enforce role division, audit triage (`Accept` / `Downgrade` / `Reject`), and KV-cache discipline automatically.
 
-## Daily 5-Command Cheatsheet
-
-Set `S` to `<path-to-repo>/scripts/codex_run.py`:
-
-1. **Check resolved model, timeouts & backend status**
-   ```bash
-   python "$S" status
-   ```
-2. **Dispatch cohesive multi-file dev wave (`workspace-write` + isolated build cache)**
-   ```bash
-   python "$S" run --mode dev --cwd "/path/to/repo" --target-dir "/path/to/target" --prompt-file task.md
-   ```
-3. **Run adversarial P0/P1/P2 code or plan audit (`read-only` + structured JSON schema)**
-   ```bash
-   python "$S" run --mode audit --cwd "/path/to/repo" --prompt-file audit.md
-   ```
-4. **Run read-only codebase research or diff review (`read-only`)**
-   ```bash
-   python "$S" run --mode research --cwd "/path/to/repo" --prompt-file research.md
-   ```
-5. **Resume thread for follow-ups or timeout recovery (reuses KV-Cache & sandbox)**
-   ```bash
-   python "$S" resume <thread_id> --cwd "/path/to/repo" --prompt-file followup.md
-   ```
-
-> **Optional standing daemon & mid-turn steering**: Run `python "$S" daemon run` in a dedicated terminal/daemon task; subsequent `run` / `resume` / `fork` calls automatically reuse it and allow `python "$S" steer <thread_id> --prompt "..."`.
-
-## Verify Locally
+### 3. Verify Environment
 ```bash
-python scripts/test_codex_run.py
 python scripts/codex_run.py status
+python scripts/test_codex_run.py
+```
+
+## 5 Daily Commands
+
+Set `S="scripts/codex_run.py"` (or your installed skill script path):
+
+```bash
+# 1. Check detected Codex CLI, model, effort, timeouts & backend
+python "$S" status
+
+# 2. Multi-file dev wave (workspace-write + isolated build cache)
+python "$S" run --mode dev --cwd /path/to/repo --target-dir /path/to/target --prompt-file task.md
+
+# 3. Adversarial P0/P1/P2 code or plan audit (read-only + JSON Schema)
+python "$S" run --mode audit --cwd /path/to/repo --prompt-file audit.md
+
+# 4. Read-only codebase research or diff review
+python "$S" run --mode research --cwd /path/to/repo --prompt-file research.md
+
+# 5. Resume thread for follow-ups or timeout recovery (preserves cache & sandbox)
+python "$S" resume <thread_id> --cwd /path/to/repo --prompt-file followup.md
+```
+
+> Pass `--prompt-file -` (or pipe `stdin`) for safe multi-line input, and add `--json-summary` when integrating with scripts or CI.
+
+## Modes at a Glance
+
+| Mode | Sandbox | Wall Timeout | Idle Watchdog | Output |
+| :--- | :--- | :--- | :--- | :--- |
+| `dev` | `workspace-write` | 60m | 12m | Markdown (`result.md`) |
+| `audit` | `read-only` | 50m | 11m | Structured JSON (`audit-report.schema.json`) |
+| `plan-review` | `read-only` | 50m | 11m | Structured JSON (`audit-report.schema.json`) |
+| `review` | `read-only` | 40m | 10m | Markdown (`result.md`) |
+| `research` | `read-only` | 40m | 10m | Markdown (`result.md`) |
+| `resume` / `fork` | Inherited (`read-only` fallback) | 50m | 11m | Markdown or `--output-schema` |
+
+<details>
+<summary><strong>Advanced: Standing <code>app-server</code> Daemon, <code>fork</code> &amp; Mid-Turn <code>steer</code></strong></summary>
+
+`--backend auto` (default) reuses a local loopback `codex app-server` daemon secured by a random capability token whenever running, and falls back smoothly to `codex exec --json` otherwise.
+
+```bash
+# Start a standing local daemon (foreground or `daemon start` detached)
+python "$S" daemon run
+
+# Branch an existing thread while reusing prefix cache
+python "$S" fork <thread_id> --cwd /path/to/repo --prompt-file alt.md
+
+# Guide an active turn mid-flight
+python "$S" steer <thread_id> --prompt "Focus only on error handling in parser.py"
+```
+
+</details>
+
+<details>
+<summary><strong>Advanced: Environment Variables</strong></summary>
+
+| Variable | Purpose |
+| :--- | :--- |
+| `CODEX_BIN` | Custom path to `codex` executable |
+| `CODEX_RUN_MODEL` | Default model override (falls back to `~/.codex/config.toml`) |
+| `CODEX_RUN_EFFORT` | Default reasoning effort (`low` \| `medium` \| `high` \| `xhigh` \| `max`) |
+| `CODEX_RUN_ARTIFACT_ROOT` | Custom base directory for `progress.log` / `result.md` / `meta.json` |
+| `CODEX_RUN_STATE_DIR` | Custom directory for tracked thread and daemon state |
+
+</details>
+
+## Structure
+
+```text
+codex-run/
+├── SKILL.md                          # Agent Skill specification (read by host agents)
+├── README.md                         # English documentation
+├── README.zh-CN.md                   # 简体中文文档
+├── schemas/
+│   └── audit-report.schema.json      # Strict P0/P1/P2 audit JSON Schema
+├── scripts/
+│   ├── codex_run.py                  # Cross-platform zero-dependency orchestrator
+│   └── test_codex_run.py             # Stdlib unit test suite
+└── references/
+    └── host-agent-rules.md           # Copy-paste collaboration rules for any host agent
 ```
