@@ -108,7 +108,7 @@ python "$S" steer <thread_id> --prompt "Focus only on error handling in parser.p
 | :--- | :--- |
 | `CODEX_BIN` | Custom path to `codex` executable |
 | `CODEX_RUN_MODEL` | Default model override (falls back to `~/.codex/config.toml`) |
-| `CODEX_RUN_EFFORT` | Default reasoning effort (`low` \| `medium` \| `high` \| `xhigh` \| `max`) |
+| `CODEX_RUN_EFFORT` | Default reasoning effort (`none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra`, or any model-advertised level) |
 | `CODEX_RUN_ARTIFACT_ROOT` | Custom base directory for `progress.log` / `result.md` / `meta.json` |
 | `CODEX_RUN_STATE_DIR` | Custom directory for tracked thread and daemon state |
 

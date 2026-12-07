@@ -108,7 +108,7 @@ python "$S" steer <thread_id> --prompt "只聚焦排查 parser.py 中的异常�
 | :--- | :--- |
 | `CODEX_BIN` | 手动指定 `codex` 可执行文件路径 |
 | `CODEX_RUN_MODEL` | 覆写默认模型名（默认读取 `~/.codex/config.toml`） |
-| `CODEX_RUN_EFFORT` | 覆写默认推理强度（`low` \| `medium` \| `high` \| `xhigh` \| `max`） |
+| `CODEX_RUN_EFFORT` | 覆写默认推理强度（`none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra`，或目标模型支持的任意等级） |
 | `CODEX_RUN_ARTIFACT_ROOT` | 自定义 `progress.log` / `result.md` / `meta.json` 产物根目录 |
 | `CODEX_RUN_STATE_DIR` | 自定义线程跟踪与守护进程状态目录 |
 

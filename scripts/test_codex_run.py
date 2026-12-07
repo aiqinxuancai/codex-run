@@ -62,14 +62,42 @@ experimental_bearer_token = "sk-super-secret-token"
             home = Path(td)
             (home / "config.toml").write_text(raw, encoding="utf-8")
             (home / "models_cache.json").write_text(
-                json.dumps({"models": [{"slug": "gpt-5.4"}, {"slug": "gpt-5.3-codex"}]}),
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "slug": "gpt-6.1-sol",
+                                "default_reasoning_level": "low",
+                                "supported_reasoning_levels": [
+                                    {"effort": "low"},
+                                    {"effort": "medium"},
+                                    {"effort": "high"},
+                                    {"effort": "xhigh"},
+                                    {"effort": "max"},
+                                    {"effort": "ultra"},
+                                ],
+                            },
+                            {
+                                "id": "gpt-6.2-sol",
+                                "defaultReasoningEffort": "none",
+                                "supportedReasoningEfforts": [{"reasoningEffort": "none"}],
+                            },
+                        ]
+                    }
+                ),
                 encoding="utf-8",
             )
             cfg = cr.load_codex_config(home)
             self.assertEqual(cfg["model"], "gpt-5.4")
             self.assertEqual(cfg["model_reasoning_effort"], "xhigh")
             self.assertEqual(cfg["provider_name"], "demo-provider")
-            self.assertEqual(cfg["cached_models"], ["gpt-5.4", "gpt-5.3-codex"])
+            self.assertEqual(cfg["cached_models"], ["gpt-6.1-sol", "gpt-6.2-sol"])
+            self.assertEqual(
+                cfg["cached_model_details"][0]["supported_efforts"],
+                ["low", "medium", "high", "xhigh", "max", "ultra"],
+            )
+            self.assertEqual(cfg["cached_model_details"][1]["default_effort"], "none")
+            self.assertEqual(cfg["cached_model_details"][1]["supported_efforts"], ["none"])
             # Ensure no secret ever leaks into serialized config dictionary.
             self.assertNotIn("sk-super-secret-token", json.dumps(cfg))
 
@@ -146,8 +174,8 @@ class TestArgumentAssemblyAndSchema(unittest.TestCase):
                 cwd=str(cwd),
                 sandbox="workspace-write",
                 result_path=result_md,
-                model="gpt-5.4",
-                effort="high",
+                model="gpt-6.1-sol",
+                effort="ultra",
                 target_dir=str(tdir),
             )
             self.assertEqual(args[0], "exec")
@@ -155,11 +183,27 @@ class TestArgumentAssemblyAndSchema(unittest.TestCase):
             self.assertEqual(args[args.index("-s") + 1], "workspace-write")
             self.assertIn('sandbox_mode="workspace-write"', args)
             self.assertIn('approval_policy="never"', args)
-            self.assertIn('model_reasoning_effort="high"', args)
+            self.assertIn('model_reasoning_effort="ultra"', args)
             self.assertIn("--add-dir", args)
             self.assertEqual(args[args.index("--add-dir") + 1], str(tdir.resolve()))
             self.assertNotIn("--ephemeral", args)
             self.assertEqual(args[-1], "-")
+
+    def test_effort_parser_accepts_ultra_none_custom_and_rejects_invalid(self) -> None:
+        parser = cr.build_parser()
+        for eff in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "custom-tier"):
+            ns = parser.parse_args(["run", "--mode", "review", "--cwd", ".", "--effort", eff, "--prompt", "hi"])
+            self.assertEqual(ns.effort, eff)
+        for bad in ("", "   ", 'high"; rm -rf /', "two words"):
+            with self.assertRaises(cr.argparse.ArgumentTypeError):
+                cr.validate_effort(bad)
+        m_ns = parser.parse_args(["models"])
+        self.assertEqual(m_ns.source, "official")
+        self.assertFalse(m_ns.include_hidden)
+        m_ns2 = parser.parse_args(["models", "--source", "cache", "--include-hidden", "--json"])
+        self.assertEqual(m_ns2.source, "cache")
+        self.assertTrue(m_ns2.include_hidden)
+        self.assertTrue(m_ns2.json)
 
     def test_build_exec_args_audit_read_only_and_resume_fork(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -57,7 +57,9 @@ SCRIPT_PATH = Path(__file__).resolve()
 SKILL_DIR = SCRIPT_PATH.parent.parent
 DEFAULT_AUDIT_SCHEMA = SKILL_DIR / "schemas" / "audit-report.schema.json"
 
-SUPPORTED_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+COMMON_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+SUPPORTED_EFFORTS = COMMON_EFFORTS  # Backwards-compatible alias; --effort accepts any valid model-advertised level.
+EFFORT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SUPPORTED_SANDBOXES = ("read-only", "workspace-write")
 SUPPORTED_BACKENDS = ("auto", "app-server", "exec")
 
@@ -441,6 +443,56 @@ def _redact_secrets(obj: Any) -> Any:
     return obj
 
 
+def validate_effort(value: str) -> str:
+    """Validate a reasoning effort level without locking out model-specific levels (e.g. none, ultra)."""
+    cleaned = value.strip()
+    if not cleaned or not EFFORT_NAME_RE.fullmatch(cleaned):
+        raise argparse.ArgumentTypeError(
+            f"Invalid reasoning effort {value!r}; expected a non-empty identifier such as "
+            f"{', '.join(COMMON_EFFORTS)}."
+        )
+    return cleaned
+
+
+def _extract_model_details(entries: Iterable[Any]) -> List[Dict[str, Any]]:
+    details: List[Dict[str, Any]] = []
+    for entry in entries:
+        if isinstance(entry, str) and entry.strip():
+            details.append({"slug": entry.strip(), "default_effort": None, "supported_efforts": []})
+        elif isinstance(entry, dict):
+            slug = entry.get("slug") or entry.get("id") or entry.get("model") or entry.get("name")
+            if not isinstance(slug, str) or not slug.strip():
+                continue
+            default_eff = entry.get("default_reasoning_level") or entry.get("defaultReasoningEffort")
+            raw_levels = (
+                entry.get("supported_reasoning_levels")
+                or entry.get("supportedReasoningEfforts")
+                or entry.get("reasoning_efforts")
+                or entry.get("supported_efforts")
+                or []
+            )
+            efforts: List[str] = []
+            if isinstance(raw_levels, list):
+                for item in raw_levels:
+                    if isinstance(item, str) and item.strip():
+                        eff = item.strip()
+                    elif isinstance(item, dict):
+                        val = item.get("effort") or item.get("reasoningEffort") or item.get("level")
+                        eff = val.strip() if isinstance(val, str) and val.strip() else ""
+                    else:
+                        eff = ""
+                    if eff and eff not in efforts:
+                        efforts.append(eff)
+            details.append(
+                {
+                    "slug": slug.strip(),
+                    "default_effort": default_eff.strip() if isinstance(default_eff, str) and default_eff.strip() else None,
+                    "supported_efforts": efforts,
+                }
+            )
+    return details
+
+
 def load_codex_config(codex_home: Optional[Path] = None) -> Dict[str, Any]:
     """Load non-secret Codex configuration defaults from ~/.codex/config.toml."""
     home = codex_home or get_codex_home()
@@ -461,20 +513,17 @@ def load_codex_config(codex_home: Optional[Path] = None) -> Dict[str, Any]:
     providers = safe.get("model_providers") if isinstance(safe.get("model_providers"), dict) else {}
     active_provider = providers.get(provider_id) if isinstance(provider_id, str) else None
 
-    cached_models: List[str] = []
+    cached_model_details: List[Dict[str, Any]] = []
     cache_path = home / "models_cache.json"
     if cache_path.is_file():
         try:
             cache_data = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
-            for entry in cache_data.get("models", []):
-                if isinstance(entry, str):
-                    cached_models.append(entry)
-                elif isinstance(entry, dict):
-                    slug = entry.get("slug") or entry.get("id") or entry.get("name")
-                    if isinstance(slug, str):
-                        cached_models.append(slug)
+            raw_models = cache_data.get("models")
+            if isinstance(raw_models, list):
+                cached_model_details = _extract_model_details(raw_models)
         except Exception:
             pass
+    cached_models = [m["slug"] for m in cached_model_details]
 
     return {
         "codex_home": str(home),
@@ -501,6 +550,7 @@ def load_codex_config(codex_home: Optional[Path] = None) -> Dict[str, Any]:
             safe.get("approval_policy") if isinstance(safe.get("approval_policy"), str) else None
         ),
         "cached_models": cached_models,
+        "cached_model_details": cached_model_details,
     }
 
 
@@ -1122,7 +1172,7 @@ def build_exec_args(
     if model:
         args.extend(["-m", model])
     if effort:
-        args.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        args.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
     if schema_path:
         args.extend(["--output-schema", str(schema_path)])
     if skip_git_repo_check:
@@ -2638,11 +2688,69 @@ def handle_daemon(args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
 
+def probe_official_model_list(
+    codex_bin: str,
+    *,
+    include_hidden: bool = False,
+    timeout: float = 5.0,
+) -> List[Dict[str, Any]]:
+    """Query Codex CLI's embedded official OpenAI model catalog via an isolated CODEX_HOME (zero network)."""
+    cmd = build_codex_argv(codex_bin, ["app-server", "-c", 'model_provider="openai"', "--stdio"])
+    with tempfile.TemporaryDirectory(prefix="codex-official-catalog-") as tmp_home:
+        env = build_subprocess_env(extra_env={"CODEX_HOME": tmp_home})
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "env": env,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = win_no_window_flags()
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception:
+            return []
+        client = AppServerClient(StdioJsonRpcTransport(proc))
+        try:
+            client.initialize(timeout=min(3.0, timeout))
+            res = client.request("model/list", {"includeHidden": include_hidden}, timeout=timeout)
+            raw = res.get("data") or res.get("models") or []
+            return _extract_model_details(raw) if isinstance(raw, list) else []
+        except Exception:
+            return []
+        finally:
+            client.close()
+
+
 def handle_models(args: argparse.Namespace) -> int:
     codex_bin = resolve_codex_binary()
     probe = probe_codex_cli(codex_bin)
     config = load_codex_config()
     eff_model, eff_effort = resolve_model_and_effort(None, None, config)
+
+    source_req = getattr(args, "source", "official")
+    include_hidden = bool(getattr(args, "include_hidden", False))
+    catalog_source = source_req
+    model_details: List[Dict[str, Any]] = []
+
+    if source_req == "official":
+        if codex_bin and probe.get("supports_app_server"):
+            model_details = probe_official_model_list(codex_bin, include_hidden=include_hidden)
+        if not model_details:
+            model_details = list(config.get("cached_model_details") or [])
+            catalog_source = "cache (fallback)" if model_details else "unavailable"
+    else:
+        model_details = list(config.get("cached_model_details") or [])
+        catalog_source = "cache"
+
+    model_slugs = [m["slug"] for m in model_details]
+
     payload = {
         "codex_binary": probe["path"],
         "codex_version": probe["version"],
@@ -2652,8 +2760,13 @@ def handle_models(args: argparse.Namespace) -> int:
         "provider_name": config.get("provider_name"),
         "provider_wire_api": config.get("provider_wire_api"),
         "provider_requires_openai_auth": config.get("provider_requires_openai_auth"),
-        "supported_efforts": list(SUPPORTED_EFFORTS),
-        "cached_models": config.get("cached_models") or [],
+        "catalog_source": catalog_source,
+        "common_efforts": list(COMMON_EFFORTS),
+        "supported_efforts": list(COMMON_EFFORTS),
+        "accepts_custom_effort": True,
+        "cached_models": model_slugs,
+        "cached_model_details": model_details,
+        "available_models": model_details,
         "config_path": config.get("config_path"),
     }
     if args.json:
@@ -2669,9 +2782,15 @@ def handle_models(args: argparse.Namespace) -> int:
         f"provider:         {payload['model_provider'] or '<default>'} "
         f"(name={payload['provider_name'] or 'n/a'}, wire={payload['provider_wire_api'] or 'n/a'})"
     )
-    print(f"supported_effort: {', '.join(SUPPORTED_EFFORTS)}")
-    if payload["cached_models"]:
-        print(f"cached_models:    {', '.join(payload['cached_models'][:20])}")
+    print(f"catalog_source:   {catalog_source}")
+    print(f"common_efforts:   {', '.join(COMMON_EFFORTS)} (any model-advertised level accepted)")
+    if model_details:
+        print("available_models:")
+        width = max(len(m["slug"]) for m in model_details[:30])
+        for m in model_details[:30]:
+            def_e = m.get("default_effort") or "-"
+            effs = ", ".join(m.get("supported_efforts") or []) or "-"
+            print(f"  - {m['slug']:<{width}}  default={def_e:<8}  efforts=[{effs}]")
     return EXIT_OK
 
 
@@ -2762,9 +2881,9 @@ def _add_common_exec_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=None, help="Override Codex model (default: from ~/.codex/config.toml).")
     parser.add_argument(
         "--effort",
-        choices=SUPPORTED_EFFORTS,
+        type=validate_effort,
         default=None,
-        help="Override reasoning effort (low|medium|high|xhigh|max).",
+        help="Override reasoning effort (e.g. none|minimal|low|medium|high|xhigh|max|ultra, or any model-advertised level).",
     )
     parser.add_argument("--output-schema", default=None, help="JSON Schema path constraining final response.")
     parser.add_argument(
@@ -2869,7 +2988,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("daemon_action", choices=("start", "run", "stop", "status"))
 
     # models
-    p_models = sub.add_parser("models", help="Show resolved Codex model, provider, and reasoning effort defaults.")
+    p_models = sub.add_parser("models", help="Show resolved Codex model, provider, and official reasoning effort catalog.")
+    p_models.add_argument(
+        "--source",
+        choices=("official", "cache"),
+        default="official",
+        help="Catalog source: official (Codex CLI built-in OpenAI catalog, default) or cache (~/.codex/models_cache.json).",
+    )
+    p_models.add_argument(
+        "--include-hidden",
+        action="store_true",
+        help="Include hidden/internal models when querying the official catalog.",
+    )
     p_models.add_argument("--json", action="store_true", help="Output as JSON.")
 
     # status

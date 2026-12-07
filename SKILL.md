@@ -85,11 +85,12 @@ sandboxing, persistent resumable threads, and clean artifact output.
 
 Let `<SCRIPT>` be `<SKILL_DIR>/scripts/codex_run.py`.
 
-### A. Inspect Resolved Model, Timeouts & Backend
+### A. Inspect Resolved Model, Per-Model Efforts, Timeouts & Backend
 ```bash
 python "<SCRIPT>" status
 python "<SCRIPT>" models
 ```
+(`models` lists each locally available model together with its default and supported reasoning effort levels — e.g. `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or any model-advertised level — so the host agent can pass accurate `--model` / `--effort` overrides when needed.)
 
 ### B. Cohesive Multi-File Implementation Wave (`dev`)
 Write a UTF-8 prompt file containing **Goal**, **Owned files**, **Out of scope**, **Locked interfaces**, and **Verification commands**, then dispatch:
