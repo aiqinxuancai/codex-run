@@ -85,12 +85,27 @@ sandboxing, persistent resumable threads, and clean artifact output.
 
 Let `<SCRIPT>` be `<SKILL_DIR>/scripts/codex_run.py`.
 
-### A. Inspect Resolved Model, Per-Model Efforts, Timeouts & Backend
+### A. Inspect Resolved Model, Per-Model Efforts, Context Limits, Timeouts & Backend
 ```bash
 python "<SCRIPT>" status
 python "<SCRIPT>" models
 ```
-(`models` lists each locally available model together with its default and supported reasoning effort levels — e.g. `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or any model-advertised level — so the host agent can pass accurate `--model` / `--effort` overrides when needed.)
+(`models` lists each locally available model together with its default/supported reasoning effort levels — e.g. `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or any model-advertised level — plus cached default/maximum context window sizes `ctx=<default>/max=<max>` when available, so the host agent can confirm model capabilities before passing optional overrides.)
+
+#### Optional Context Window & Auto-Compact Overrides
+Both `--context-window` (maps to Codex `model_context_window`) and `--auto-compact-limit` (maps to Codex `model_auto_compact_token_limit`) are **optional** on `run`, `resume`, and `fork` (when omitted, Codex uses `~/.codex/config.toml` or model defaults).
+
+> **Confirm the target model's maximum context window before setting these flags.** Run `python "<SCRIPT>" models` (or check your model/provider documentation) first so `--context-window` does not exceed the model's supported cap, and always keep `--auto-compact-limit` strictly below the effective context window (typically leaving ~10% headroom for tool outputs and compaction):
+>
+> ```bash
+> python "<SCRIPT>" run \
+>   --mode dev \
+>   --cwd "/path/to/repo" \
+>   --model "gpt-5.6-sol" \
+>   --context-window 1000000 \
+>   --auto-compact-limit 900000 \
+>   --prompt-file "/tmp/task.prompt.md"
+> ```
 
 ### B. Cohesive Multi-File Implementation Wave (`dev`)
 Write a UTF-8 prompt file containing **Goal**, **Owned files**, **Out of scope**, **Locked interfaces**, and **Verification commands**, then dispatch:

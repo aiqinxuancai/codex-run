@@ -102,6 +102,25 @@ python "$S" steer <thread_id> --prompt "只聚焦排查 parser.py 中的异常�
 </details>
 
 <details>
+<summary><strong>进阶：可选指定上下文长度与自动压缩阈值</strong></summary>
+
+`run`、`resume`、`fork` 支持**可选**参数 `--context-window <tokens>`（对应 Codex 的 `model_context_window`）与 `--auto-compact-limit <tokens>`（对应 `model_auto_compact_token_limit`）；默认不传时沿用 `~/.codex/config.toml` 或 Codex 模型默认上限。
+
+> **注意**：使用前请务必**先明确目标模型的最大上下文窗口**（可运行 `python "$S" models` 查看已知的 `ctx=<默认>/max=<最大>` 上限，或核对模型/供应商文档），避免超出实际支持范围；同时 `--auto-compact-limit` 必须严格小于实际生效的上下文窗口（建议预留约 10% 余量）。
+
+```bash
+python "$S" run \
+  --mode dev \
+  --cwd /path/to/repo \
+  --model gpt-5.6-sol \
+  --context-window 1000000 \
+  --auto-compact-limit 900000 \
+  --prompt-file task.md
+```
+
+</details>
+
+<details>
 <summary><strong>进阶：环境变量配置</strong></summary>
 
 | 环境变量 | 作用 |
@@ -109,6 +128,8 @@ python "$S" steer <thread_id> --prompt "只聚焦排查 parser.py 中的异常�
 | `CODEX_BIN` | 手动指定 `codex` 可执行文件路径 |
 | `CODEX_RUN_MODEL` | 覆写默认模型名（默认读取 `~/.codex/config.toml`） |
 | `CODEX_RUN_EFFORT` | 覆写默认推理强度（`none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra`，或目标模型支持的任意等级） |
+| `CODEX_RUN_CONTEXT_WINDOW` | 可选覆写 `model_context_window`（务必先明确目标模型最大上下文后再设置） |
+| `CODEX_RUN_AUTO_COMPACT_LIMIT` | 可选覆写 `model_auto_compact_token_limit`（须严格小于实际生效上下文窗口） |
 | `CODEX_RUN_ARTIFACT_ROOT` | 自定义 `progress.log` / `result.md` / `meta.json` 产物根目录 |
 | `CODEX_RUN_STATE_DIR` | 自定义线程跟踪与守护进程状态目录 |
 

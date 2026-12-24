@@ -45,6 +45,8 @@ class TestConfigAndResolution(unittest.TestCase):
 model_provider = "custom"
 model = "gpt-5.4"
 model_reasoning_effort = "xhigh"
+model_context_window = 1000000
+model_auto_compact_token_limit = 900000
 sandbox_mode = "danger-full-access"
 
 [model_providers.custom]
@@ -68,6 +70,9 @@ experimental_bearer_token = "sk-super-secret-token"
                             {
                                 "slug": "gpt-6.1-sol",
                                 "default_reasoning_level": "low",
+                                "context_window": 500000,
+                                "max_context_window": 872000,
+                                "effective_context_window_percent": 95,
                                 "supported_reasoning_levels": [
                                     {"effort": "low"},
                                     {"effort": "medium"},
@@ -90,12 +95,17 @@ experimental_bearer_token = "sk-super-secret-token"
             cfg = cr.load_codex_config(home)
             self.assertEqual(cfg["model"], "gpt-5.4")
             self.assertEqual(cfg["model_reasoning_effort"], "xhigh")
+            self.assertEqual(cfg["model_context_window"], 1000000)
+            self.assertEqual(cfg["model_auto_compact_token_limit"], 900000)
             self.assertEqual(cfg["provider_name"], "demo-provider")
             self.assertEqual(cfg["cached_models"], ["gpt-6.1-sol", "gpt-6.2-sol"])
             self.assertEqual(
                 cfg["cached_model_details"][0]["supported_efforts"],
                 ["low", "medium", "high", "xhigh", "max", "ultra"],
             )
+            self.assertEqual(cfg["cached_model_details"][0]["context_window"], 500000)
+            self.assertEqual(cfg["cached_model_details"][0]["max_context_window"], 872000)
+            self.assertEqual(cfg["cached_model_details"][0]["effective_context_window_percent"], 95)
             self.assertEqual(cfg["cached_model_details"][1]["default_effort"], "none")
             self.assertEqual(cfg["cached_model_details"][1]["supported_efforts"], ["none"])
             # Ensure no secret ever leaks into serialized config dictionary.
@@ -131,6 +141,72 @@ experimental_bearer_token = "sk-super-secret-token"
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_context_limits_resolution_validation_and_warnings(self) -> None:
+        env_keys = (
+            "CODEX_RUN_CONTEXT_WINDOW",
+            "CODEX_DELEGATE_CONTEXT_WINDOW",
+            "CODEX_RUN_AUTO_COMPACT_LIMIT",
+            "CODEX_DELEGATE_AUTO_COMPACT_LIMIT",
+        )
+        saved = {k: os.environ.pop(k, None) for k in env_keys}
+        try:
+            # Optional by default -> (None, None)
+            self.assertEqual(cr.resolve_context_limits(None, None), (None, None))
+
+            # Precedence: CLI > CODEX_RUN_* > CODEX_DELEGATE_*
+            os.environ["CODEX_DELEGATE_CONTEXT_WINDOW"] = "500000"
+            os.environ["CODEX_DELEGATE_AUTO_COMPACT_LIMIT"] = "450000"
+            self.assertEqual(cr.resolve_context_limits(None, None), (500000, 450000))
+
+            os.environ["CODEX_RUN_CONTEXT_WINDOW"] = "872000"
+            os.environ["CODEX_RUN_AUTO_COMPACT_LIMIT"] = "780000"
+            self.assertEqual(cr.resolve_context_limits(None, None), (872000, 780000))
+
+            self.assertEqual(cr.resolve_context_limits(1000000, 900000), (1000000, 900000))
+
+            # auto_compact_limit must be strictly less than context_window
+            with self.assertRaises(ValueError):
+                cr.resolve_context_limits(500000, 500000)
+            with self.assertRaises(ValueError):
+                cr.resolve_context_limits(500000, 600000)
+
+            # Invalid env values fail loudly
+            os.environ["CODEX_RUN_CONTEXT_WINDOW"] = "not-a-number"
+            with self.assertRaises(ValueError):
+                cr.resolve_context_limits(None, None)
+            os.environ["CODEX_RUN_CONTEXT_WINDOW"] = "0"
+            with self.assertRaises(ValueError):
+                cr.resolve_context_limits(None, None)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # Advisory warnings when exceeding cached model bounds
+        cfg = {
+            "cached_model_details": [
+                {"slug": "gpt-5.6-sol", "context_window": 272000, "max_context_window": 872000},
+                {"slug": "gpt-6-astra", "context_window": 1050000, "max_context_window": 1050000},
+            ]
+        }
+        self.assertEqual(cr.check_context_limit_warnings("gpt-5.6-sol", None, None, cfg), [])
+        self.assertEqual(cr.check_context_limit_warnings("gpt-5.6-sol", 872000, 780000, cfg), [])
+        self.assertEqual(cr.check_context_limit_warnings("gpt-6-astra", 1000000, 900000, cfg), [])
+        warns = cr.check_context_limit_warnings("gpt-5.6-sol", 1000000, 900000, cfg)
+        self.assertEqual(len(warns), 2)
+        self.assertIn("max_context_window=872000", warns[0])
+        self.assertIn("--auto-compact-limit=900000", warns[1])
+
+        # Enrich official model list with cached context window metadata
+        enriched = cr._enrich_model_context_from_cache(
+            [{"slug": "gpt-5.6-sol", "default_effort": "low", "supported_efforts": ["low"]}],
+            cfg["cached_model_details"],
+        )
+        self.assertEqual(enriched[0]["context_window"], 272000)
+        self.assertEqual(enriched[0]["max_context_window"], 872000)
 
 
 class TestArgumentAssemblyAndSchema(unittest.TestCase):
@@ -187,7 +263,79 @@ class TestArgumentAssemblyAndSchema(unittest.TestCase):
             self.assertIn("--add-dir", args)
             self.assertEqual(args[args.index("--add-dir") + 1], str(tdir.resolve()))
             self.assertNotIn("--ephemeral", args)
+            self.assertFalse(any(a.startswith("model_context_window=") for a in args))
+            self.assertFalse(any(a.startswith("model_auto_compact_token_limit=") for a in args))
             self.assertEqual(args[-1], "-")
+
+    def test_context_limit_cli_and_exec_args(self) -> None:
+        parser = cr.build_parser()
+        ns_default = parser.parse_args(["run", "--mode", "review", "--cwd", ".", "--prompt", "hi"])
+        self.assertIsNone(ns_default.context_window)
+        self.assertIsNone(ns_default.auto_compact_limit)
+
+        ns_set = parser.parse_args(
+            [
+                "run",
+                "--mode",
+                "dev",
+                "--cwd",
+                ".",
+                "--model",
+                "gpt-5.6-sol",
+                "--context-window",
+                "1000000",
+                "--auto-compact-limit",
+                "900000",
+                "--prompt",
+                "hi",
+            ]
+        )
+        self.assertEqual(ns_set.context_window, 1000000)
+        self.assertEqual(ns_set.auto_compact_limit, 900000)
+
+        for bad in ("0", "-100", "abc", "100.5", ""):
+            with self.assertRaises(cr.argparse.ArgumentTypeError):
+                cr.validate_positive_int(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td) / "repo"
+            cwd.mkdir()
+            result_md = Path(td) / "result.md"
+
+            run_args = cr.build_exec_args(
+                action="run",
+                cwd=str(cwd),
+                sandbox="workspace-write",
+                result_path=result_md,
+                model="gpt-5.6-sol",
+                context_window=1000000,
+                auto_compact_limit=900000,
+            )
+            self.assertIn("model_context_window=1000000", run_args)
+            self.assertIn("model_auto_compact_token_limit=900000", run_args)
+
+            resume_args = cr.build_exec_args(
+                action="resume",
+                cwd=str(cwd),
+                sandbox="read-only",
+                result_path=result_md,
+                thread_id="019d-test-uuid",
+                context_window=872000,
+                auto_compact_limit=780000,
+            )
+            r_idx = resume_args.index("resume")
+            self.assertGreater(resume_args.index("model_context_window=872000"), r_idx)
+            self.assertGreater(resume_args.index("model_auto_compact_token_limit=780000"), r_idx)
+
+            with self.assertRaises(ValueError):
+                cr.build_exec_args(
+                    action="run",
+                    cwd=str(cwd),
+                    sandbox="read-only",
+                    result_path=result_md,
+                    context_window=500000,
+                    auto_compact_limit=500000,
+                )
 
     def test_effort_parser_accepts_ultra_none_custom_and_rejects_invalid(self) -> None:
         parser = cr.build_parser()
@@ -827,10 +975,51 @@ class TestWebSocketAndAppServerBackend(unittest.TestCase):
             # Confirm unexpected server request received an RPC error response
             declines = [m for m in transport.sent if m.get("id") == 99 and "error" in m]
             self.assertEqual(len(declines), 1)
-            # Confirm thread/start explicitly requested non-ephemeral + read-only
+            # Confirm thread/start explicitly requested non-ephemeral + read-only and omitted config when unset
             t_start = [m for m in transport.sent if m.get("method") == "thread/start"][0]
             self.assertIs(t_start["params"]["ephemeral"], False)
             self.assertEqual(t_start["params"]["sandbox"], "read-only")
+            self.assertNotIn("config", t_start["params"])
+
+            # Verify optional context window & auto-compact overrides are forwarded in thread/start config
+            art2 = cr.RunArtifacts("review", str(root / "art_app_ctx"))
+            transport2 = MockTransport()
+            client2 = cr.AppServerClient(transport2)
+            res2 = cr.execute_via_app_server(
+                client=client2,
+                backend_label="app-server-daemon",
+                action="run",
+                mode="review",
+                cwd=str(repo),
+                sandbox="read-only",
+                prompt="check app-server context overrides",
+                model="gpt-5.6-sol",
+                effort="high",
+                schema_path=None,
+                thread_id=None,
+                add_dirs=(),
+                target_dir=None,
+                timeout_sec=20,
+                idle_timeout_sec=10,
+                artifacts=art2,
+                state=state,
+                on_thread_id=lambda _tid: None,
+                context_window=1000000,
+                auto_compact_limit=900000,
+            )
+            self.assertEqual(res2.exit_code, 0)
+            self.assertEqual(res2.context_window, 1000000)
+            self.assertEqual(res2.auto_compact_limit, 900000)
+            t_start2 = [m for m in transport2.sent if m.get("method") == "thread/start"][0]
+            self.assertEqual(
+                t_start2["params"].get("config"),
+                {"model_context_window": 1000000, "model_auto_compact_token_limit": 900000},
+            )
+            summary2 = res2.to_summary_dict()
+            self.assertEqual(summary2["context_window"], 1000000)
+            self.assertEqual(summary2["auto_compact_limit"], 900000)
+            self.assertIn("--context-window 1000000", summary2["resume_cmd"] or "")
+            self.assertIn("--auto-compact-limit 900000", summary2["resume_cmd"] or "")
 
 
 if __name__ == "__main__":

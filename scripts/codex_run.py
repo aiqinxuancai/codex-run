@@ -69,6 +69,10 @@ SECRET_KEY_RE = re.compile(
     r"(token|secret|password|passwd|api[_-]?key|authorization|bearer|credential)",
     re.IGNORECASE,
 )
+NON_SECRET_TOKEN_KEY_RE = re.compile(
+    r"^(?:model_auto_compact_token_limit(?:_scope)?|(?:max_|input_|output_|cached_|reasoning_|total_)?tokens?)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -193,6 +197,8 @@ def format_resume_command(
     cwd: str,
     mode: Optional[str] = None,
     script_path: Optional[Path] = None,
+    context_window: Optional[int] = None,
+    auto_compact_limit: Optional[int] = None,
 ) -> str:
     sp = script_path or SCRIPT_PATH
     parts = [
@@ -205,6 +211,10 @@ def format_resume_command(
     ]
     if mode and mode in MODE_SPECS:
         parts.extend(["--mode", mode])
+    if context_window is not None:
+        parts.extend(["--context-window", str(context_window)])
+    if auto_compact_limit is not None:
+        parts.extend(["--auto-compact-limit", str(auto_compact_limit)])
     parts.extend(["--prompt", '"Continue from where you left off."'])
     return " ".join(parts)
 
@@ -433,7 +443,8 @@ def _redact_secrets(obj: Any) -> Any:
     if isinstance(obj, dict):
         clean: Dict[str, Any] = {}
         for k, v in obj.items():
-            if SECRET_KEY_RE.search(str(k)):
+            key_str = str(k)
+            if SECRET_KEY_RE.search(key_str) and not NON_SECRET_TOKEN_KEY_RE.fullmatch(key_str):
                 clean[k] = "<redacted>"
             else:
                 clean[k] = _redact_secrets(v)
@@ -441,6 +452,25 @@ def _redact_secrets(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_redact_secrets(item) for item in obj]
     return obj
+
+
+def _as_positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    return None
+
+
+def validate_positive_int(value: str) -> int:
+    """Validate a strictly positive integer CLI argument (e.g. token limits)."""
+    cleaned = value.strip()
+    if not cleaned or not re.fullmatch(r"\d+", cleaned):
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {value!r}.")
+    parsed = int(cleaned)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer (> 0), got {value!r}.")
+    return parsed
 
 
 def validate_effort(value: str) -> str:
@@ -458,7 +488,16 @@ def _extract_model_details(entries: Iterable[Any]) -> List[Dict[str, Any]]:
     details: List[Dict[str, Any]] = []
     for entry in entries:
         if isinstance(entry, str) and entry.strip():
-            details.append({"slug": entry.strip(), "default_effort": None, "supported_efforts": []})
+            details.append(
+                {
+                    "slug": entry.strip(),
+                    "default_effort": None,
+                    "supported_efforts": [],
+                    "context_window": None,
+                    "max_context_window": None,
+                    "effective_context_window_percent": None,
+                }
+            )
         elif isinstance(entry, dict):
             slug = entry.get("slug") or entry.get("id") or entry.get("model") or entry.get("name")
             if not isinstance(slug, str) or not slug.strip():
@@ -483,11 +522,25 @@ def _extract_model_details(entries: Iterable[Any]) -> List[Dict[str, Any]]:
                         eff = ""
                     if eff and eff not in efforts:
                         efforts.append(eff)
+            ctx_window = _as_positive_int(
+                entry.get("context_window") if "context_window" in entry else entry.get("contextWindow")
+            )
+            max_ctx_window = _as_positive_int(
+                entry.get("max_context_window") if "max_context_window" in entry else entry.get("maxContextWindow")
+            )
+            eff_ctx_pct = _as_positive_int(
+                entry.get("effective_context_window_percent")
+                if "effective_context_window_percent" in entry
+                else entry.get("effectiveContextWindowPercent")
+            )
             details.append(
                 {
                     "slug": slug.strip(),
                     "default_effort": default_eff.strip() if isinstance(default_eff, str) and default_eff.strip() else None,
                     "supported_efforts": efforts,
+                    "context_window": ctx_window,
+                    "max_context_window": max_ctx_window,
+                    "effective_context_window_percent": eff_ctx_pct,
                 }
             )
     return details
@@ -543,6 +596,8 @@ def load_codex_config(codex_home: Optional[Path] = None) -> Dict[str, Any]:
             if isinstance(safe.get("model_reasoning_effort"), str)
             else None
         ),
+        "model_context_window": _as_positive_int(safe.get("model_context_window")),
+        "model_auto_compact_token_limit": _as_positive_int(safe.get("model_auto_compact_token_limit")),
         "config_sandbox_mode": (
             safe.get("sandbox_mode") if isinstance(safe.get("sandbox_mode"), str) else None
         ),
@@ -576,6 +631,102 @@ def resolve_model_and_effort(
     return (model.strip() if isinstance(model, str) and model.strip() else None), (
         effort.strip() if isinstance(effort, str) and effort.strip() else None
     )
+
+
+def _parse_env_positive_int(env_names: Sequence[str]) -> Optional[int]:
+    for name in env_names:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        cleaned = raw.strip()
+        if not re.fullmatch(r"\d+", cleaned) or int(cleaned) <= 0:
+            raise ValueError(f"Invalid {name}={raw!r}: expected a positive integer (> 0).")
+        return int(cleaned)
+    return None
+
+
+def resolve_context_limits(
+    cli_context_window: Optional[int],
+    cli_auto_compact_limit: Optional[int],
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve optional per-run context window and auto-compact token limit overrides.
+
+    Precedence: CLI flag > CODEX_RUN_* env > CODEX_DELEGATE_* env > None (use Codex/config default).
+    """
+    if cli_context_window is not None:
+        if isinstance(cli_context_window, bool) or not isinstance(cli_context_window, int) or cli_context_window <= 0:
+            raise ValueError(f"--context-window must be a positive integer, got {cli_context_window!r}.")
+        ctx_window: Optional[int] = cli_context_window
+    else:
+        ctx_window = _parse_env_positive_int(("CODEX_RUN_CONTEXT_WINDOW", "CODEX_DELEGATE_CONTEXT_WINDOW"))
+
+    if cli_auto_compact_limit is not None:
+        if (
+            isinstance(cli_auto_compact_limit, bool)
+            or not isinstance(cli_auto_compact_limit, int)
+            or cli_auto_compact_limit <= 0
+        ):
+            raise ValueError(f"--auto-compact-limit must be a positive integer, got {cli_auto_compact_limit!r}.")
+        compact_limit: Optional[int] = cli_auto_compact_limit
+    else:
+        compact_limit = _parse_env_positive_int(
+            ("CODEX_RUN_AUTO_COMPACT_LIMIT", "CODEX_DELEGATE_AUTO_COMPACT_LIMIT")
+        )
+
+    if ctx_window is not None and compact_limit is not None and compact_limit >= ctx_window:
+        raise ValueError(
+            f"--auto-compact-limit ({compact_limit}) must be strictly less than "
+            f"--context-window ({ctx_window}) to leave headroom for compaction and output."
+        )
+    return ctx_window, compact_limit
+
+
+def check_context_limit_warnings(
+    model: Optional[str],
+    context_window: Optional[int],
+    auto_compact_limit: Optional[int],
+    config: Dict[str, Any],
+) -> List[str]:
+    """Emit advisory warnings when optional context overrides exceed cached model bounds."""
+    if context_window is None and auto_compact_limit is None:
+        return []
+    if not model:
+        return []
+    details = config.get("cached_model_details")
+    if not isinstance(details, list):
+        return []
+    matched = next((m for m in details if isinstance(m, dict) and m.get("slug") == model), None)
+    if not matched:
+        return []
+
+    warnings: List[str] = []
+    cached_default = _as_positive_int(matched.get("context_window"))
+    cached_max = _as_positive_int(matched.get("max_context_window"))
+    known_cap = cached_max or cached_default
+
+    if context_window is not None and known_cap is not None and context_window > known_cap:
+        warnings.append(
+            f"--context-window={context_window} exceeds cached max_context_window={known_cap} "
+            f"for model '{model}' (default={cached_default or 'unknown'}); "
+            "Codex or the provider may clamp the effective window. Verify the model's real max context first."
+        )
+    effective_ceiling = (
+        context_window
+        if context_window is not None
+        else (_as_positive_int(config.get("model_context_window")) or cached_default)
+    )
+    if auto_compact_limit is not None:
+        if known_cap is not None and auto_compact_limit >= known_cap:
+            warnings.append(
+                f"--auto-compact-limit={auto_compact_limit} is >= cached max_context_window={known_cap} "
+                f"for model '{model}'; auto-compaction may not trigger before hitting the ceiling."
+            )
+        elif effective_ceiling is not None and auto_compact_limit >= effective_ceiling:
+            warnings.append(
+                f"--auto-compact-limit={auto_compact_limit} is >= effective context window ({effective_ceiling}) "
+                f"for model '{model}'; set --context-window higher or lower --auto-compact-limit."
+            )
+    return warnings
 
 
 # ---------------------------------------------------------------------------
@@ -912,10 +1063,18 @@ class RunResult:
     commands_run: int = 0
     files_changed: int = 0
     schema_path: Optional[str] = None
+    context_window: Optional[int] = None
+    auto_compact_limit: Optional[int] = None
 
     def to_summary_dict(self) -> Dict[str, Any]:
         resume_cmd = (
-            format_resume_command(self.thread_id, self.cwd, self.mode)
+            format_resume_command(
+                self.thread_id,
+                self.cwd,
+                self.mode,
+                context_window=self.context_window,
+                auto_compact_limit=self.auto_compact_limit,
+            )
             if self.thread_id
             else None
         )
@@ -928,6 +1087,8 @@ class RunResult:
             "cwd": self.cwd,
             "model": self.model,
             "effort": self.effort,
+            "context_window": self.context_window,
+            "auto_compact_limit": self.auto_compact_limit,
             "thread_id": self.thread_id,
             "turn_id": self.turn_id,
             "elapsed_sec": round(self.elapsed_sec, 2),
@@ -1130,6 +1291,8 @@ def build_exec_args(
     add_dirs: Optional[Sequence[str]] = None,
     target_dir: Optional[str] = None,
     skip_git_repo_check: bool = True,
+    context_window: Optional[int] = None,
+    auto_compact_limit: Optional[int] = None,
 ) -> List[str]:
     """Assemble safe `codex exec` arguments. Never adds `--ephemeral`; reads prompt from stdin (`-`)."""
     if action not in ("run", "resume", "fork"):
@@ -1138,6 +1301,18 @@ def build_exec_args(
         raise ValueError(f"Unsupported sandbox mode: {sandbox}")
     if action in ("resume", "fork") and not thread_id:
         raise ValueError(f"thread_id is required for action={action}")
+    if context_window is not None and (
+        isinstance(context_window, bool) or not isinstance(context_window, int) or context_window <= 0
+    ):
+        raise ValueError(f"context_window must be a positive integer, got {context_window!r}")
+    if auto_compact_limit is not None and (
+        isinstance(auto_compact_limit, bool) or not isinstance(auto_compact_limit, int) or auto_compact_limit <= 0
+    ):
+        raise ValueError(f"auto_compact_limit must be a positive integer, got {auto_compact_limit!r}")
+    if context_window is not None and auto_compact_limit is not None and auto_compact_limit >= context_window:
+        raise ValueError(
+            f"auto_compact_limit ({auto_compact_limit}) must be strictly less than context_window ({context_window})"
+        )
 
     resolved_cwd = str(Path(cwd).expanduser().resolve())
     writable_dirs: List[str] = []
@@ -1173,6 +1348,10 @@ def build_exec_args(
         args.extend(["-m", model])
     if effort:
         args.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
+    if context_window is not None:
+        args.extend(["-c", f"model_context_window={context_window}"])
+    if auto_compact_limit is not None:
+        args.extend(["-c", f"model_auto_compact_token_limit={auto_compact_limit}"])
     if schema_path:
         args.extend(["--output-schema", str(schema_path)])
     if skip_git_repo_check:
@@ -1702,6 +1881,8 @@ def execute_via_exec(
     artifacts: RunArtifacts,
     state: StateStore,
     on_thread_id: Callable[[str], None],
+    context_window: Optional[int] = None,
+    auto_compact_limit: Optional[int] = None,
 ) -> RunResult:
     codex_args = build_exec_args(
         action=action,
@@ -1715,14 +1896,22 @@ def execute_via_exec(
         add_dirs=add_dirs,
         target_dir=target_dir,
         skip_git_repo_check=skip_git_repo_check,
+        context_window=context_window,
+        auto_compact_limit=auto_compact_limit,
     )
     argv = build_codex_argv(codex_bin, codex_args)
     env = build_subprocess_env(extra_env=extra_env, target_dir=target_dir)
     resolved_cwd = str(Path(cwd).expanduser().resolve())
 
+    ctx_parts: List[str] = []
+    if context_window is not None:
+        ctx_parts.append(f"context_window={context_window}")
+    if auto_compact_limit is not None:
+        ctx_parts.append(f"auto_compact_limit={auto_compact_limit}")
+    ctx_suffix = (" " + " ".join(ctx_parts)) if ctx_parts else ""
     artifacts.log_progress(
         f"launch backend=exec action={action} mode={mode} sandbox={sandbox} "
-        f"model={model or '<config-default>'} effort={effort or '<config-default>'} cwd={resolved_cwd}"
+        f"model={model or '<config-default>'} effort={effort or '<config-default>'}{ctx_suffix} cwd={resolved_cwd}"
     )
 
     popen_kwargs: Dict[str, Any] = {
@@ -1801,6 +1990,8 @@ def execute_via_exec(
                 "cwd": resolved_cwd,
                 "model": model,
                 "effort": effort,
+                "context_window": context_window,
+                "auto_compact_limit": auto_compact_limit,
                 "backend": "exec",
                 "last_artifact_dir": str(artifacts.root),
             },
@@ -1870,6 +2061,8 @@ def execute_via_exec(
                         "cwd": resolved_cwd,
                         "model": model,
                         "effort": effort,
+                        "context_window": context_window,
+                        "auto_compact_limit": auto_compact_limit,
                         "backend": "exec",
                         "last_artifact_dir": str(artifacts.root),
                     },
@@ -1952,6 +2145,8 @@ def execute_via_exec(
                 "cwd": resolved_cwd,
                 "model": model,
                 "effort": effort,
+                "context_window": context_window,
+                "auto_compact_limit": auto_compact_limit,
                 "backend": "exec",
                 "active_turn_id": None,
                 "last_status": status,
@@ -1977,6 +2172,8 @@ def execute_via_exec(
         commands_run=commands_run,
         files_changed=files_changed,
         schema_path=str(schema_path) if schema_path else None,
+        context_window=context_window,
+        auto_compact_limit=auto_compact_limit,
     )
 
 
@@ -2005,11 +2202,19 @@ def execute_via_app_server(
     artifacts: RunArtifacts,
     state: StateStore,
     on_thread_id: Callable[[str], None],
+    context_window: Optional[int] = None,
+    auto_compact_limit: Optional[int] = None,
 ) -> RunResult:
     resolved_cwd = str(Path(cwd).expanduser().resolve())
+    ctx_parts: List[str] = []
+    if context_window is not None:
+        ctx_parts.append(f"context_window={context_window}")
+    if auto_compact_limit is not None:
+        ctx_parts.append(f"auto_compact_limit={auto_compact_limit}")
+    ctx_suffix = (" " + " ".join(ctx_parts)) if ctx_parts else ""
     artifacts.log_progress(
         f"launch backend={backend_label} action={action} mode={mode} sandbox={sandbox} "
-        f"model={model or '<config-default>'} effort={effort or '<config-default>'} cwd={resolved_cwd}"
+        f"model={model or '<config-default>'} effort={effort or '<config-default>'}{ctx_suffix} cwd={resolved_cwd}"
     )
 
     start_mono = time.monotonic()
@@ -2034,6 +2239,13 @@ def execute_via_app_server(
         }
         if model:
             common_thread_params["model"] = model
+        thread_config: Dict[str, Any] = {}
+        if context_window is not None:
+            thread_config["model_context_window"] = context_window
+        if auto_compact_limit is not None:
+            thread_config["model_auto_compact_token_limit"] = auto_compact_limit
+        if thread_config:
+            common_thread_params["config"] = thread_config
 
         if action == "run":
             resp = client.request("thread/start", common_thread_params, timeout=20.0)
@@ -2091,6 +2303,8 @@ def execute_via_app_server(
                 "cwd": resolved_cwd,
                 "model": model,
                 "effort": effort,
+                "context_window": context_window,
+                "auto_compact_limit": auto_compact_limit,
                 "backend": backend_label,
                 "active_turn_id": observed_turn_id,
                 "last_artifact_dir": str(artifacts.root),
@@ -2277,6 +2491,8 @@ def execute_via_app_server(
                 "cwd": resolved_cwd,
                 "model": model,
                 "effort": effort,
+                "context_window": context_window,
+                "auto_compact_limit": auto_compact_limit,
                 "backend": backend_label,
                 "active_turn_id": None,
                 "last_status": status,
@@ -2302,6 +2518,8 @@ def execute_via_app_server(
         commands_run=commands_run,
         files_changed=files_changed,
         schema_path=str(schema_path) if schema_path else None,
+        context_window=context_window,
+        auto_compact_limit=auto_compact_limit,
     )
 
 
@@ -2366,6 +2584,12 @@ def print_compact_summary(result: RunResult, json_summary: bool = False) -> None
         f"effort={result.effort or '<default>'} cmds={result.commands_run} files={result.files_changed}",
         flush=True,
     )
+    if result.context_window is not None or result.auto_compact_limit is not None:
+        print(
+            f"context: context_window={result.context_window or '<default>'} "
+            f"auto_compact_limit={result.auto_compact_limit or '<default>'}",
+            flush=True,
+        )
     print(f"tokens: {result.tokens.format_compact()}", flush=True)
     print(f"progress_log: {result.artifacts.progress_log}", flush=True)
     print(f"result_md:    {result.artifacts.result_md}", flush=True)
@@ -2373,7 +2597,14 @@ def print_compact_summary(result: RunResult, json_summary: bool = False) -> None
         print(f"error:        {result.error_message}", flush=True)
     if result.thread_id:
         print(
-            f"resume_cmd:   {format_resume_command(result.thread_id, result.cwd, result.mode)}",
+            "resume_cmd:   "
+            + format_resume_command(
+                result.thread_id,
+                result.cwd,
+                result.mode,
+                context_window=result.context_window,
+                auto_compact_limit=result.auto_compact_limit,
+            ),
             flush=True,
         )
 
@@ -2451,6 +2682,9 @@ def handle_execute(args: argparse.Namespace, action: str) -> int:
     try:
         prompt = read_prompt(args.prompt, args.prompt_file)
         extra_env = parse_env_overrides(args.env)
+        eff_context_window, eff_auto_compact_limit = resolve_context_limits(
+            args.context_window, args.auto_compact_limit
+        )
     except (ValueError, FileNotFoundError) as exc:
         print(f"[codex-run] ERROR: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -2482,6 +2716,10 @@ def handle_execute(args: argparse.Namespace, action: str) -> int:
 
     artifacts = RunArtifacts(mode=f"{action}-{eff_mode}" if action != "run" else eff_mode, artifact_dir=args.artifact_dir)
 
+    for warn in check_context_limit_warnings(eff_model, eff_context_window, eff_auto_compact_limit, config):
+        artifacts.log_progress(f"WARNING: {warn}")
+        print(f"[codex-run] WARNING: {warn}", file=sys.stderr, flush=True)
+
     # First-line immediate announcement before launching Codex.
     if not args.json_summary:
         print(
@@ -2491,13 +2729,26 @@ def handle_execute(args: argparse.Namespace, action: str) -> int:
 
     def _announce_thread(tid: str) -> None:
         if not args.json_summary:
+            ctx_bits: List[str] = []
+            if eff_context_window is not None:
+                ctx_bits.append(f"context_window={eff_context_window}")
+            if eff_auto_compact_limit is not None:
+                ctx_bits.append(f"auto_compact_limit={eff_auto_compact_limit}")
+            ctx_info = (" " + " ".join(ctx_bits)) if ctx_bits else ""
             print(
                 f"[codex-run] thread_id={tid} mode={eff_mode} sandbox={eff_sandbox} "
-                f"model={eff_model or '<default>'} effort={eff_effort or '<default>'}",
+                f"model={eff_model or '<default>'} effort={eff_effort or '<default>'}{ctx_info}",
                 flush=True,
             )
             print(
-                f"[codex-run] resume_hint: {format_resume_command(tid, resolved_cwd, eff_mode)}",
+                "[codex-run] resume_hint: "
+                + format_resume_command(
+                    tid,
+                    resolved_cwd,
+                    eff_mode,
+                    context_window=eff_context_window,
+                    auto_compact_limit=eff_auto_compact_limit,
+                ),
                 flush=True,
             )
 
@@ -2568,6 +2819,8 @@ def handle_execute(args: argparse.Namespace, action: str) -> int:
             artifacts=artifacts,
             state=state,
             on_thread_id=_announce_thread,
+            context_window=eff_context_window,
+            auto_compact_limit=eff_auto_compact_limit,
         )
     else:
         result = execute_via_exec(
@@ -2590,6 +2843,8 @@ def handle_execute(args: argparse.Namespace, action: str) -> int:
             artifacts=artifacts,
             state=state,
             on_thread_id=_announce_thread,
+            context_window=eff_context_window,
+            auto_compact_limit=eff_auto_compact_limit,
         )
 
     print_compact_summary(result, json_summary=args.json_summary)
@@ -2728,25 +2983,57 @@ def probe_official_model_list(
             client.close()
 
 
+def _enrich_model_context_from_cache(
+    model_details: List[Dict[str, Any]],
+    cached_details: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    by_slug = {
+        str(item["slug"]): item
+        for item in cached_details
+        if isinstance(item, dict) and isinstance(item.get("slug"), str)
+    }
+    enriched: List[Dict[str, Any]] = []
+    for entry in model_details:
+        merged = dict(entry)
+        cached = by_slug.get(str(merged.get("slug") or ""))
+        if cached:
+            for field_name in ("context_window", "max_context_window", "effective_context_window_percent"):
+                if merged.get(field_name) is None and cached.get(field_name) is not None:
+                    merged[field_name] = cached[field_name]
+        enriched.append(merged)
+    return enriched
+
+
 def handle_models(args: argparse.Namespace) -> int:
     codex_bin = resolve_codex_binary()
     probe = probe_codex_cli(codex_bin)
     config = load_codex_config()
     eff_model, eff_effort = resolve_model_and_effort(None, None, config)
+    try:
+        env_ctx_window, env_compact_limit = resolve_context_limits(None, None)
+    except ValueError:
+        env_ctx_window, env_compact_limit = None, None
+    eff_ctx_window = env_ctx_window if env_ctx_window is not None else config.get("model_context_window")
+    eff_compact_limit = (
+        env_compact_limit if env_compact_limit is not None else config.get("model_auto_compact_token_limit")
+    )
 
     source_req = getattr(args, "source", "official")
     include_hidden = bool(getattr(args, "include_hidden", False))
     catalog_source = source_req
     model_details: List[Dict[str, Any]] = []
+    cached_details = list(config.get("cached_model_details") or [])
 
     if source_req == "official":
         if codex_bin and probe.get("supports_app_server"):
             model_details = probe_official_model_list(codex_bin, include_hidden=include_hidden)
-        if not model_details:
-            model_details = list(config.get("cached_model_details") or [])
+        if model_details:
+            model_details = _enrich_model_context_from_cache(model_details, cached_details)
+        else:
+            model_details = cached_details
             catalog_source = "cache (fallback)" if model_details else "unavailable"
     else:
-        model_details = list(config.get("cached_model_details") or [])
+        model_details = cached_details
         catalog_source = "cache"
 
     model_slugs = [m["slug"] for m in model_details]
@@ -2756,6 +3043,8 @@ def handle_models(args: argparse.Namespace) -> int:
         "codex_version": probe["version"],
         "resolved_default_model": eff_model,
         "resolved_default_effort": eff_effort,
+        "resolved_default_context_window": eff_ctx_window,
+        "resolved_default_auto_compact_limit": eff_compact_limit,
         "model_provider": config.get("model_provider"),
         "provider_name": config.get("provider_name"),
         "provider_wire_api": config.get("provider_wire_api"),
@@ -2779,6 +3068,10 @@ def handle_models(args: argparse.Namespace) -> int:
     print(f"default_model:    {payload['resolved_default_model'] or '<unset>'}")
     print(f"default_effort:   {payload['resolved_default_effort'] or '<unset>'}")
     print(
+        f"context_limits:   window={eff_ctx_window or '<model-default>'}, "
+        f"auto_compact={eff_compact_limit or '<model-default>'}"
+    )
+    print(
         f"provider:         {payload['model_provider'] or '<default>'} "
         f"(name={payload['provider_name'] or 'n/a'}, wire={payload['provider_wire_api'] or 'n/a'})"
     )
@@ -2786,11 +3079,21 @@ def handle_models(args: argparse.Namespace) -> int:
     print(f"common_efforts:   {', '.join(COMMON_EFFORTS)} (any model-advertised level accepted)")
     if model_details:
         print("available_models:")
-        width = max(len(m["slug"]) for m in model_details[:30])
-        for m in model_details[:30]:
+        shown = model_details[:30]
+        width = max(len(m["slug"]) for m in shown)
+        ctx_labels = [
+            f"ctx={m.get('context_window') or '-'}/max={m.get('max_context_window') or '-'}"
+            if (m.get("context_window") is not None or m.get("max_context_window") is not None)
+            else "ctx=-"
+            for m in shown
+        ]
+        ctx_width = max(len(lbl) for lbl in ctx_labels)
+        has_any_ctx = any(lbl != "ctx=-" for lbl in ctx_labels)
+        for m, ctx_lbl in zip(shown, ctx_labels):
             def_e = m.get("default_effort") or "-"
             effs = ", ".join(m.get("supported_efforts") or []) or "-"
-            print(f"  - {m['slug']:<{width}}  default={def_e:<8}  efforts=[{effs}]")
+            ctx_col = f"  {ctx_lbl:<{ctx_width}}" if has_any_ctx else ""
+            print(f"  - {m['slug']:<{width}}  default={def_e:<8}{ctx_col}  efforts=[{effs}]")
     return EXIT_OK
 
 
@@ -2800,6 +3103,14 @@ def handle_status(args: argparse.Namespace) -> int:
     config = load_codex_config()
     state = StateStore()
     eff_model, eff_effort = resolve_model_and_effort(None, None, config)
+    try:
+        env_ctx_window, env_compact_limit = resolve_context_limits(None, None)
+    except ValueError:
+        env_ctx_window, env_compact_limit = None, None
+    eff_ctx_window = env_ctx_window if env_ctx_window is not None else config.get("model_context_window")
+    eff_compact_limit = (
+        env_compact_limit if env_compact_limit is not None else config.get("model_auto_compact_token_limit")
+    )
 
     daemon_connected = connect_running_daemon(state, timeout=1.0)
     if daemon_connected is not None:
@@ -2827,6 +3138,8 @@ def handle_status(args: argparse.Namespace) -> int:
         "codex": probe,
         "resolved_default_model": eff_model,
         "resolved_default_effort": eff_effort,
+        "resolved_default_context_window": eff_ctx_window,
+        "resolved_default_auto_compact_limit": eff_compact_limit,
         "config_sandbox_mode": config.get("config_sandbox_mode"),
         "effective_auto_backend": effective_backend,
         "managed_daemon": daemon_status,
@@ -2846,6 +3159,10 @@ def handle_status(args: argparse.Namespace) -> int:
     print(f"codex_cli:        {probe['version'] or 'NOT FOUND'} ({probe['path'] or 'n/a'})")
     print(f"capabilities:     exec_json={probe['supports_exec_json']}, app_server={probe['supports_app_server']}")
     print(f"defaults:         model={eff_model or '<unset>'}, effort={eff_effort or '<unset>'}")
+    print(
+        f"context_limits:   window={eff_ctx_window or '<model-default>'}, "
+        f"auto_compact={eff_compact_limit or '<model-default>'}"
+    )
     print(
         f"backend(auto):    {effective_backend} "
         f"(managed_daemon={'running ' + str(daemon_status['url']) if daemon_status['running'] else 'stopped -> fallback exec'})"
@@ -2884,6 +3201,24 @@ def _add_common_exec_args(parser: argparse.ArgumentParser) -> None:
         type=validate_effort,
         default=None,
         help="Override reasoning effort (e.g. none|minimal|low|medium|high|xhigh|max|ultra, or any model-advertised level).",
+    )
+    parser.add_argument(
+        "--context-window",
+        type=validate_positive_int,
+        default=None,
+        help=(
+            "Optional override for Codex model_context_window (tokens). "
+            "Only set after confirming the target model's maximum context window (e.g. via `models`)."
+        ),
+    )
+    parser.add_argument(
+        "--auto-compact-limit",
+        type=validate_positive_int,
+        default=None,
+        help=(
+            "Optional override for Codex model_auto_compact_token_limit (tokens). "
+            "Only set after confirming the target model's maximum context window; keep below effective context window."
+        ),
     )
     parser.add_argument("--output-schema", default=None, help="JSON Schema path constraining final response.")
     parser.add_argument(

@@ -102,6 +102,25 @@ python "$S" steer <thread_id> --prompt "Focus only on error handling in parser.p
 </details>
 
 <details>
+<summary><strong>Advanced: Optional Context Window &amp; Auto-Compact Overrides</strong></summary>
+
+`run`, `resume`, and `fork` optionally accept `--context-window <tokens>` (`model_context_window`) and `--auto-compact-limit <tokens>` (`model_auto_compact_token_limit`). Omit them to use `~/.codex/config.toml` or model defaults.
+
+> **Important**: Always **confirm the target model's maximum context window first** (run `python "$S" models` to inspect known `ctx=<default>/max=<max>` limits, or check your model/provider docs) before enabling these flags, and keep `--auto-compact-limit` strictly below the effective context window (e.g. ~10% headroom).
+
+```bash
+python "$S" run \
+  --mode dev \
+  --cwd /path/to/repo \
+  --model gpt-5.6-sol \
+  --context-window 1000000 \
+  --auto-compact-limit 900000 \
+  --prompt-file task.md
+```
+
+</details>
+
+<details>
 <summary><strong>Advanced: Environment Variables</strong></summary>
 
 | Variable | Purpose |
@@ -109,6 +128,8 @@ python "$S" steer <thread_id> --prompt "Focus only on error handling in parser.p
 | `CODEX_BIN` | Custom path to `codex` executable |
 | `CODEX_RUN_MODEL` | Default model override (falls back to `~/.codex/config.toml`) |
 | `CODEX_RUN_EFFORT` | Default reasoning effort (`none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra`, or any model-advertised level) |
+| `CODEX_RUN_CONTEXT_WINDOW` | Optional default override for `model_context_window` (only set after confirming target model's max context window) |
+| `CODEX_RUN_AUTO_COMPACT_LIMIT` | Optional default override for `model_auto_compact_token_limit` (must stay strictly below effective context window) |
 | `CODEX_RUN_ARTIFACT_ROOT` | Custom base directory for `progress.log` / `result.md` / `meta.json` |
 | `CODEX_RUN_STATE_DIR` | Custom directory for tracked thread and daemon state |
 
